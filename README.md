@@ -20,8 +20,7 @@ It adds a **Prompt Picker** button to the ComfyUI toolbar when possible, plus an
 Clone this repository into your ComfyUI `custom_nodes` directory:
 
 ```powershell
-cd path\to\ComfyUI\custom_nodes
-git clone <this-repo-url> comfy-prompt-picker
+git clone https://github.com/whatsthisaithing/comfy-prompt-picker
 ```
 
 Restart ComfyUI and refresh the browser.
