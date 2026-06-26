@@ -1,0 +1,13 @@
+[project]
+name = "comfy-prompt-picker"
+version = "0.1.0"
+description = "A ComfyUI extension for organizing and copying favorite prompts."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Comfy Prompt Picker Contributors" }]
+dependencies = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
