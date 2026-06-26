@@ -774,17 +774,25 @@ function importPrompts() {
   input.click();
 }
 
-function addToolbarButton() {
-  const existingButton = document.getElementById("comfy-prompt-picker-button");
+function getToolbarButtons() {
+  return [...document.querySelectorAll("#comfy-prompt-picker-button, button.cpp-toolbar-button")];
+}
 
-  const button = existingButton ?? document.createElement("button");
-  if (!existingButton) {
-    button.id = "comfy-prompt-picker-button";
-    button.className = "cpp-toolbar-button comfyui-button comfyui-menu-mobile-collapse";
-    button.type = "button";
-    button.title = "Open Prompt Picker";
-    button.textContent = "Prompt Picker";
-    button.addEventListener("click", openPanel);
+function normalizeToolbarButton(button) {
+  button.id = "comfy-prompt-picker-button";
+  button.className = "cpp-toolbar-button comfyui-button comfyui-menu-mobile-collapse";
+  button.type = "button";
+  button.title = "Open Prompt Picker";
+  button.textContent = "Prompt Picker";
+  button.onclick = openPanel;
+  return button;
+}
+
+function addToolbarButton() {
+  const existingButtons = getToolbarButtons();
+  const button = normalizeToolbarButton(existingButtons[0] ?? document.createElement("button"));
+  for (const duplicate of existingButtons.slice(1)) {
+    duplicate.remove();
   }
 
   const settingsGroup = app.menu?.settingsGroup?.element;
