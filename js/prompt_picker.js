@@ -780,37 +780,52 @@ function addToolbarButton() {
   const button = existingButton ?? document.createElement("button");
   if (!existingButton) {
     button.id = "comfy-prompt-picker-button";
-    button.className = "cpp-toolbar-button";
+    button.className = "cpp-toolbar-button comfyui-button comfyui-menu-mobile-collapse";
     button.type = "button";
     button.title = "Open Prompt Picker";
     button.textContent = "Prompt Picker";
     button.addEventListener("click", openPanel);
   }
 
+  const settingsGroup = app.menu?.settingsGroup?.element;
+  if (settingsGroup?.parentElement) {
+    button.classList.remove("cpp-floating-trigger");
+    settingsGroup.before(button);
+    return true;
+  }
+
   const menuContainer = app.ui?.menuContainer;
-  if (menuContainer) {
+  if (menuContainer?.isConnected && !menuContainer.hidden) {
     button.classList.remove("cpp-floating-trigger");
     menuContainer.appendChild(button);
-    return;
+    return true;
   }
 
   const candidates = [
-    ".comfy-menu",
     ".comfyui-menu",
+    ".comfyui-menu-right",
+    ".comfyui-menu-left",
+    ".comfyui-body-top",
+    ".comfyui-topbar",
+    ".comfyui-top-bar",
+    ".comfy-menu",
     "#comfyui-menu",
     ".p-toolbar",
     ".topbar",
     "header",
   ];
-  const host = candidates.map((selector) => document.querySelector(selector)).find(Boolean);
+  const host = candidates
+    .map((selector) => document.querySelector(selector))
+    .find((element) => element && element.isConnected && element.getClientRects().length);
   if (host) {
     button.classList.remove("cpp-floating-trigger");
     host.appendChild(button);
-    return;
+    return true;
   }
 
   button.classList.add("cpp-floating-trigger");
   document.body.appendChild(button);
+  return false;
 }
 
 app.registerExtension({
@@ -833,6 +848,12 @@ app.registerExtension({
     addToolbarButton();
     window.setTimeout(addToolbarButton, 500);
     window.setTimeout(addToolbarButton, 1500);
+    window.setTimeout(addToolbarButton, 3500);
+    const observer = new MutationObserver(() => {
+      if (addToolbarButton()) observer.disconnect();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    window.setTimeout(() => observer.disconnect(), 10000);
     try {
       state.data = await fetchData();
       ensureSelection();
