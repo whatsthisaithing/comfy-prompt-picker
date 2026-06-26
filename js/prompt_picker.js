@@ -254,13 +254,31 @@ function injectStyles() {
       border: 1px solid transparent;
       border-radius: 6px;
       color: #e8edf5;
-      cursor: pointer;
       display: grid;
       gap: 8px;
-      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-columns: minmax(0, 1fr) auto auto;
       padding: 9px 10px;
+    }
+    .cpp-folder-select {
+      background: transparent;
+      border: 0;
+      color: inherit;
+      cursor: pointer;
+      min-width: 0;
+      padding: 0;
       text-align: left;
     }
+    .cpp-folder-edit {
+      background: transparent;
+      border: 0;
+      border-radius: 4px;
+      color: #c5d4e6;
+      cursor: pointer;
+      font-size: 12px;
+      min-height: 24px;
+      padding: 3px 6px;
+    }
+    .cpp-folder-edit:hover { background: rgba(255,255,255,.08); color: #fff; }
     .cpp-folder[data-active="true"] {
       background: #243241;
       border-color: rgba(100, 170, 230, .42);
@@ -488,10 +506,13 @@ function renderFolders() {
   ui.folderList.innerHTML = state.data.folders
     .map(
       (folder) => `
-        <button class="cpp-folder" data-folder-id="${escapeHtml(folder.id)}" data-active="${folder.id === state.selectedFolderId}" type="button">
-          <span class="cpp-folder-name">${escapeHtml(folder.name)}</span>
+        <div class="cpp-folder" data-folder-id="${escapeHtml(folder.id)}" data-active="${folder.id === state.selectedFolderId}">
+          <button class="cpp-folder-select" data-action="select-folder" type="button">
+            <span class="cpp-folder-name">${escapeHtml(folder.name)}</span>
+          </button>
           <span class="cpp-count">${(folder.prompts ?? []).length}</span>
-        </button>
+          <button class="cpp-folder-edit" data-action="edit-folder" title="Rename folder" type="button">Edit</button>
+        </div>
       `,
     )
     .join("");
@@ -548,14 +569,19 @@ function handlePanelClick(event) {
   const button = event.target.closest("button");
   if (!button) return;
 
+  const action = button.dataset.action;
   const folderButton = button.closest("[data-folder-id]");
-  if (folderButton) {
+  if (action === "select-folder" && folderButton) {
     state.selectedFolderId = folderButton.dataset.folderId;
     render();
     return;
   }
+  if (action === "edit-folder" && folderButton) {
+    const folder = state.data.folders.find((item) => item.id === folderButton.dataset.folderId);
+    if (folder) showFolderDialog(folder);
+    return;
+  }
 
-  const action = button.dataset.action;
   const card = button.closest("[data-prompt-id]");
   const prompt = card ? findPrompt(card.dataset.promptId) : null;
 
