@@ -1,11 +1,16 @@
 import { app } from "../../scripts/app.js";
 
 const EXTENSION_NAME = "comfy.prompt_picker";
-const API_PATH = "/prompt_picker/data";
+const API_PATH = "/prompt_picker/sets";
 const PROMPT_TYPES = ["positive", "negative", "style", "character", "setting", "note"];
+const ACTIVE_SET_KEY = "comfyPromptPicker.activeSet";
 
 let state = {
-  data: { version: 1, folders: [] },
+  data: { version: 2, folders: [] },
+  sets: [],
+  ready: false,
+  busy: false,
+  folderViewId: null,
   selectedFolderId: null,
   query: "",
   tagFilter: "",
@@ -26,6 +31,14 @@ let ui = {
   panelBuilt: false,
 };
 
+let editVersion = 0;
+let savedVersion = 0;
+let savePromise = null;
+let dragItem = null;
+
+const iconButton = (action, icon, label, extraClass = "") =>
+  `<button class="cpp-icon ${extraClass}" data-action="${action}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}" type="button"><i class="pi pi-${icon}" aria-hidden="true"></i></button>`;
+
 const escapeHtml = (value) =>
   String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -38,40 +51,61 @@ const uid = (prefix) => `${prefix}-${Date.now().toString(36)}-${Math.random().to
 
 const currentTimestamp = () => new Date().toISOString();
 
+function rememberedSet() {
+  try { return localStorage.getItem(ACTIVE_SET_KEY); } catch { return null; }
+}
+
+function rememberSet(id) {
+  try { localStorage.setItem(ACTIVE_SET_KEY, id); } catch { /* Browser preferences are optional. */ }
+}
+
 const currentFolder = () =>
   state.data.folders.find((folder) => folder.id === state.selectedFolderId) ?? state.data.folders[0] ?? null;
 
 function setStatus(message, tone = "neutral") {
+  window.clearTimeout(ui.statusTimer);
   state.status = message;
   if (!ui.status) return;
   ui.status.textContent = message;
   ui.status.dataset.tone = tone;
-  if (message) {
-    window.clearTimeout(ui.statusTimer);
+  if (message && tone !== "danger") {
     ui.statusTimer = window.setTimeout(() => setStatus(""), 2500);
   }
 }
 
-async function fetchData() {
-  const response = await fetch(API_PATH, { credentials: "same-origin" });
-  if (!response.ok) throw new Error(`Prompt Picker load failed: ${response.status}`);
+async function api(path = "", method = "GET", data) {
+  const response = await fetch(`${API_PATH}${path}`, {
+    method,
+    credentials: "same-origin",
+    ...(data === undefined ? {} : {
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+    }),
+  });
+  if (!response.ok) throw new Error(await response.text() || `Request failed: ${response.status}`);
   return response.json();
 }
 
 async function saveDataNow() {
-  const response = await fetch(API_PATH, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(state.data),
-  });
-  if (!response.ok) throw new Error(`Prompt Picker save failed: ${response.status}`);
-  state.data = await response.json();
-  ensureSelection();
-  render();
+  window.clearTimeout(ui.saveTimer);
+  if (savePromise) return savePromise;
+  savePromise = (async () => {
+    while (savedVersion < editVersion) {
+      const version = editVersion;
+      const result = await api(`/${encodeURIComponent(state.data.id)}`, "POST", state.data);
+      // Do not replace live edits made while the request was in flight.
+      state.data.revision = result.revision;
+      state.data.updated_at = result.updated_at;
+      savedVersion = version;
+      const item = state.sets.find((set) => set.id === result.id);
+      if (item) item.name = result.name;
+    }
+  })();
+  try { await savePromise; }
+  finally { savePromise = null; }
 }
 
 function scheduleSave(message = "Saved") {
+  editVersion += 1;
   window.clearTimeout(ui.saveTimer);
   ui.saveTimer = window.setTimeout(async () => {
     try {
@@ -79,36 +113,68 @@ function scheduleSave(message = "Saved") {
       setStatus(message, "success");
     } catch (error) {
       console.error(error);
-      setStatus("Save failed", "danger");
+      setStatus(`Not saved: ${error.message}`, "danger");
     }
   }, 250);
 }
 
 function ensureSelection() {
   if (!Array.isArray(state.data.folders)) state.data.folders = [];
-  if (!state.data.folders.length) {
-    state.data.folders.push({ id: uid("folder"), name: "Favorites", prompts: [] });
-  }
   if (!state.data.folders.some((folder) => folder.id === state.selectedFolderId)) {
-    state.selectedFolderId = state.data.folders[0].id;
+    state.selectedFolderId = state.data.folders[0]?.id ?? null;
   }
 }
 
-function filteredPrompts() {
-  const folder = currentFolder();
-  if (!folder) return [];
+function setBusy(value) {
+  state.busy = value;
+  if (!ui.drawer) return;
+  ui.drawer.setAttribute("aria-busy", String(value));
+  for (const control of ui.drawer.querySelectorAll("button, input, select")) {
+    control.disabled = value || (control.dataset.drag === "prompt" && Boolean(state.query || state.tagFilter || state.typeFilter));
+  }
+}
 
+async function switchSet(setId, reload = false) {
+  if (state.busy || (!reload && state.data.id === setId)) return;
+  setBusy(true);
+  try {
+    await saveDataNow();
+    const catalog = await api();
+    const id = catalog.sets.some((set) => set.id === setId) ? setId : catalog.sets[0]?.id;
+    const data = await api(`/${encodeURIComponent(id)}`);
+    state.sets = catalog.sets;
+    state.data = data;
+    rememberSet(data.id);
+    state.ready = true;
+    editVersion = savedVersion = 0;
+    state.selectedFolderId = data.folders[0]?.id ?? null;
+    state.folderViewId = null;
+    state.query = state.tagFilter = state.typeFilter = "";
+    ensureSelection();
+    render();
+    setStatus("");
+  } catch (error) {
+    console.error(error);
+    setStatus(`Could not switch sets: ${error.message}`, "danger");
+    renderSets();
+  } finally { setBusy(false); }
+}
+
+function filteredPrompts() {
   const query = state.query.trim().toLowerCase();
   const tag = state.tagFilter.trim().toLowerCase();
   const type = state.typeFilter.trim();
 
-  return folder.prompts.filter((prompt) => {
-    const haystack = [prompt.title, prompt.body, prompt.notes, ...(prompt.tags ?? [])].join(" ").toLowerCase();
-    const matchesQuery = !query || haystack.includes(query);
-    const matchesTag = !tag || (prompt.tags ?? []).some((item) => item.toLowerCase() === tag);
-    const matchesType = !type || prompt.type === type;
-    return matchesQuery && matchesTag && matchesType;
-  });
+  return state.data.folders
+    .filter((folder) => !state.folderViewId || folder.id === state.folderViewId)
+    .flatMap((folder) => folder.prompts.map((prompt) => ({ folder, prompt })))
+    .filter(({ prompt }) => {
+      const haystack = [prompt.title, prompt.body, prompt.notes, ...(prompt.tags ?? [])].join(" ").toLowerCase();
+      const matchesQuery = !query || haystack.includes(query);
+      const matchesTag = !tag || (prompt.tags ?? []).some((item) => item.toLowerCase() === tag);
+      const matchesType = !type || prompt.type === type;
+      return matchesQuery && matchesTag && matchesType;
+    });
 }
 
 function allTags() {
@@ -170,8 +236,8 @@ function injectStyles() {
       grid-template-rows: auto 1fr;
       height: 100%;
       margin-left: auto;
-      max-width: min(980px, 96vw);
-      width: 920px;
+      max-width: 100vw;
+      width: 1080px;
     }
     .cpp-header {
       align-items: center;
@@ -202,7 +268,7 @@ function injectStyles() {
     .cpp-button[data-kind="ghost"] { background: transparent; }
     .cpp-body {
       display: grid;
-      grid-template-columns: 244px minmax(0, 1fr);
+      grid-template-columns: 280px minmax(0, 1fr);
       min-height: 0;
     }
     .cpp-sidebar {
@@ -213,7 +279,8 @@ function injectStyles() {
     }
     .cpp-main {
       display: grid;
-      grid-template-rows: auto 1fr;
+      grid-template-rows: auto minmax(0, 1fr) auto;
+      min-width: 0;
       min-height: 0;
     }
     .cpp-tools {
@@ -221,7 +288,7 @@ function injectStyles() {
       border-bottom: 1px solid rgba(255,255,255,.1);
       display: grid;
       gap: 8px;
-      grid-template-columns: minmax(180px, 1fr) 150px 150px auto;
+      grid-template-columns: minmax(140px, 1fr) 130px 120px;
       padding: 12px;
     }
     .cpp-input, .cpp-textarea, .cpp-select {
@@ -255,9 +322,9 @@ function injectStyles() {
       border-radius: 6px;
       color: #e8edf5;
       display: grid;
-      gap: 8px;
-      grid-template-columns: minmax(0, 1fr) auto auto;
-      padding: 9px 10px;
+      grid-template-columns: 24px minmax(0, 1fr) auto 24px 24px;
+      gap: 4px;
+      padding: 6px 4px;
     }
     .cpp-folder-select {
       background: transparent;
@@ -268,22 +335,12 @@ function injectStyles() {
       padding: 0;
       text-align: left;
     }
-    .cpp-folder-edit {
-      background: transparent;
-      border: 0;
-      border-radius: 4px;
-      color: #c5d4e6;
-      cursor: pointer;
-      font-size: 12px;
-      min-height: 24px;
-      padding: 3px 6px;
-    }
-    .cpp-folder-edit:hover { background: rgba(255,255,255,.08); color: #fff; }
     .cpp-folder[data-active="true"] {
       background: #243241;
       border-color: rgba(100, 170, 230, .42);
     }
     .cpp-folder-name, .cpp-prompt-title {
+      display: block;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -304,7 +361,7 @@ function injectStyles() {
       align-items: center;
       display: grid;
       gap: 10px;
-      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-columns: 24px minmax(0, 1fr) auto;
     }
     .cpp-prompt-title {
       font: 700 14px/1.25 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -344,8 +401,9 @@ function injectStyles() {
     .cpp-status {
       color: #aeb7c5;
       font-size: 12px;
-      min-width: 82px;
-      text-align: right;
+      min-height: 32px;
+      padding: 8px 12px;
+      overflow-wrap: anywhere;
     }
     .cpp-status[data-tone="success"] { color: #73d69c; }
     .cpp-status[data-tone="danger"] { color: #ff9aa4; }
@@ -394,10 +452,33 @@ function injectStyles() {
       gap: 8px;
       justify-content: flex-end;
     }
+    .cpp-overlay *, .cpp-dialog-backdrop * { box-sizing: border-box; letter-spacing: 0; }
+    .cpp-set-controls { display: grid; grid-template-columns: minmax(0, 1fr) 28px 28px; gap: 4px; align-items: center; margin-bottom: 12px; }
+    .cpp-set-label { display: block; font-size: 12px; color: #aeb7c5; margin-bottom: 6px; }
+    .cpp-folder-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+    .cpp-folder-tools > :first-child { flex: 1; text-align: left; }
+    .cpp-icon { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 28px; padding: 0; background: transparent; border: 0; border-radius: 4px; color: #aeb7c5; cursor: pointer; flex-shrink: 0; }
+    .cpp-icon:hover, .cpp-icon:focus-visible { color: #fff; background: #363d46; }
+    .cpp-icon[data-action="delete-folder"]:hover { color: #ff9aa4; }
+    .cpp-drag { opacity: 0; cursor: grab; touch-action: none; }
+    .cpp-folder:hover .cpp-drag, .cpp-card:hover .cpp-drag, .cpp-drag:focus-visible { opacity: 1; }
+    .cpp-drag:disabled { cursor: not-allowed; }
+    [data-drop="before"] { box-shadow: 0 -3px 0 #73d69c; }
+    [data-drop="after"] { box-shadow: 0 3px 0 #73d69c; }
+    .cpp-folder, .cpp-card { min-width: 0; }
+    .cpp-card-head > div { min-width: 0; }
+    .cpp-meta { overflow-wrap: anywhere; }
+    .cpp-dialog [data-dialog-body] { display: grid; gap: 12px; }
+    .cpp-button:disabled, .cpp-icon:disabled { opacity: .45; cursor: not-allowed; }
+    @media (hover: none) { .cpp-drag { opacity: 1; } }
+    @media (max-width: 960px) {
+      .cpp-card-head { grid-template-columns: 24px minmax(0, 1fr); }
+      .cpp-card-head .cpp-actions { grid-column: 2; }
+    }
     @media (max-width: 760px) {
       .cpp-drawer { width: 100vw; max-width: 100vw; }
       .cpp-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
-      .cpp-sidebar { border-bottom: 1px solid rgba(255,255,255,.1); border-right: 0; max-height: 176px; }
+      .cpp-sidebar { border-bottom: 1px solid rgba(255,255,255,.1); border-right: 0; max-height: 240px; }
       .cpp-tools { grid-template-columns: 1fr; }
       .cpp-header { flex-wrap: wrap; }
     }
@@ -421,27 +502,37 @@ function buildPanel() {
   ui.drawer.innerHTML = `
     <header class="cpp-header">
       <div class="cpp-title">Prompt Picker</div>
-      <button class="cpp-button" data-action="new-folder" type="button">New Folder</button>
       <button class="cpp-button" data-action="new-prompt" data-kind="primary" type="button">New Prompt</button>
-      <button class="cpp-button" data-action="export" type="button">Export</button>
-      <button class="cpp-button" data-action="import" type="button">Import</button>
+      <button class="cpp-button" data-action="export" type="button">Export Set</button>
+      <button class="cpp-button" data-action="import" type="button">Import Set</button>
+      ${iconButton("reload", "refresh", "Reload saved prompts")}
       <button class="cpp-button" data-action="close" data-kind="ghost" type="button">Close</button>
     </header>
     <div class="cpp-body">
       <aside class="cpp-sidebar">
+        <label class="cpp-set-label" for="cpp-set-select">Prompt Set</label>
+        <div class="cpp-set-controls">
+          <select id="cpp-set-select" class="cpp-select" data-ref="set-select"></select>
+          ${iconButton("new-set", "plus", "New prompt set")}
+          ${iconButton("edit-set", "pencil", "Manage prompt set")}
+        </div>
+        <div class="cpp-folder-tools">
+          <button class="cpp-button" data-action="all-folders" type="button">All Folders</button>
+          ${iconButton("new-folder", "folder-plus", "New folder")}
+        </div>
         <div class="cpp-folder-list"></div>
       </aside>
       <main class="cpp-main">
         <div class="cpp-tools">
-          <input class="cpp-input" data-ref="search" placeholder="Search prompts" type="search" />
-          <select class="cpp-select" data-ref="tag-filter"><option value="">All tags</option></select>
-          <select class="cpp-select" data-ref="type-filter">
+          <input class="cpp-input" data-ref="search" aria-label="Search active prompt set" placeholder="Search this set" type="search" />
+          <select class="cpp-select" data-ref="tag-filter" aria-label="Filter by tag"><option value="">All tags</option></select>
+          <select class="cpp-select" data-ref="type-filter" aria-label="Filter by type">
             <option value="">All types</option>
             ${PROMPT_TYPES.map((type) => `<option value="${type}">${escapeHtml(type)}</option>`).join("")}
           </select>
-          <div class="cpp-status" aria-live="polite"></div>
         </div>
         <div class="cpp-prompt-list"></div>
+        <div class="cpp-status" aria-live="polite"></div>
       </main>
     </div>
   `;
@@ -455,10 +546,18 @@ function buildPanel() {
   ui.tagFilter = ui.drawer.querySelector('[data-ref="tag-filter"]');
   ui.typeFilter = ui.drawer.querySelector('[data-ref="type-filter"]');
   ui.status = ui.drawer.querySelector(".cpp-status");
+  ui.setSelect = ui.drawer.querySelector('[data-ref="set-select"]');
 
   ui.drawer.addEventListener("click", handlePanelClick);
+  ui.setSelect.addEventListener("change", () => switchSet(ui.setSelect.value));
+  for (const type of ["dragstart", "dragover", "drop", "dragend"]) {
+    ui.drawer.addEventListener(type, handleDrag);
+  }
+  ui.drawer.addEventListener("keydown", handleSortKey);
   ui.searchInput.addEventListener("input", () => {
     state.query = ui.searchInput.value;
+    if (state.query.trim()) state.folderViewId = null;
+    renderFolders();
     renderPrompts();
   });
   ui.tagFilter.addEventListener("change", () => {
@@ -471,7 +570,12 @@ function buildPanel() {
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && ui.overlay?.dataset.open === "true") closePanel();
+    if (event.key === "Escape" && ui.overlay?.dataset.open === "true" && !document.querySelector(".cpp-dialog-backdrop")) closePanel();
+  });
+  window.addEventListener("beforeunload", (event) => {
+    if (editVersion <= savedVersion) return;
+    event.preventDefault();
+    event.returnValue = "";
   });
 
   ui.panelBuilt = true;
@@ -480,14 +584,8 @@ function buildPanel() {
 async function openPanel() {
   buildPanel();
   ui.overlay.dataset.open = "true";
-  try {
-    state.data = await fetchData();
-    ensureSelection();
-    render();
-  } catch (error) {
-    console.error(error);
-    setStatus("Load failed", "danger");
-  }
+  await switchSet(state.data.id ?? rememberedSet(), true);
+  if (state.ready) render();
 }
 
 function closePanel() {
@@ -496,9 +594,17 @@ function closePanel() {
 
 function render() {
   if (!ui.panelBuilt) return;
+  renderSets();
   renderFolders();
   renderFilters();
   renderPrompts();
+}
+
+function renderSets() {
+  if (!ui.setSelect) return;
+  ui.setSelect.innerHTML = state.sets.map((set) =>
+    `<option value="${escapeHtml(set.id)}">${escapeHtml(set.name)}</option>`).join("");
+  ui.setSelect.value = state.data.id ?? "";
 }
 
 function renderFolders() {
@@ -506,16 +612,19 @@ function renderFolders() {
   ui.folderList.innerHTML = state.data.folders
     .map(
       (folder) => `
-        <div class="cpp-folder" data-folder-id="${escapeHtml(folder.id)}" data-active="${folder.id === state.selectedFolderId}">
+        <div class="cpp-folder" data-folder-id="${escapeHtml(folder.id)}" data-active="${folder.id === state.folderViewId}">
+          ${dragHandle("folder", "Reorder folder")}
           <button class="cpp-folder-select" data-action="select-folder" type="button">
             <span class="cpp-folder-name">${escapeHtml(folder.name)}</span>
           </button>
           <span class="cpp-count">${(folder.prompts ?? []).length}</span>
-          <button class="cpp-folder-edit" data-action="edit-folder" title="Rename folder" type="button">Edit</button>
+          ${iconButton("edit-folder", "pencil", "Rename folder")}
+          ${iconButton("delete-folder", "trash", "Delete folder")}
         </div>
       `,
     )
     .join("");
+  ui.drawer.querySelector('[data-action="all-folders"]').dataset.kind = state.folderViewId ? "ghost" : "primary";
 }
 
 function renderFilters() {
@@ -529,10 +638,9 @@ function renderFilters() {
 
 function renderPrompts() {
   const prompts = filteredPrompts();
-  const folder = currentFolder();
   ui.searchInput.value = state.query;
 
-  if (!folder) {
+  if (!state.data.folders.length) {
     ui.promptList.innerHTML = `<div class="cpp-empty">Create a folder to start collecting prompts.</div>`;
     return;
   }
@@ -544,12 +652,13 @@ function renderPrompts() {
 
   ui.promptList.innerHTML = prompts
     .map(
-      (prompt) => `
-        <article class="cpp-card" data-prompt-id="${escapeHtml(prompt.id)}">
+      ({ prompt, folder }) => `
+        <article class="cpp-card" data-prompt-id="${escapeHtml(prompt.id)}" data-folder-id="${escapeHtml(folder.id)}">
           <div class="cpp-card-head">
+            ${dragHandle("prompt", "Reorder prompt", Boolean(state.query || state.tagFilter || state.typeFilter))}
             <div>
               <div class="cpp-prompt-title">${escapeHtml(prompt.title)}</div>
-              <div class="cpp-meta">${escapeHtml(prompt.type ?? "positive")}</div>
+              <div class="cpp-meta">${escapeHtml(folder.name)} &middot; ${escapeHtml(prompt.type ?? "positive")}</div>
             </div>
             <div class="cpp-actions">
               <button class="cpp-button" data-action="copy" type="button">Copy</button>
@@ -565,14 +674,187 @@ function renderPrompts() {
     .join("");
 }
 
+function dragHandle(kind, label, disabled = false) {
+  const title = disabled ? "Clear search and filters to reorder prompts" : `${label} (Arrow Up/Down also supported)`;
+  return `<button class="cpp-icon cpp-drag" data-drag="${kind}" draggable="${!disabled}" ${disabled ? "disabled" : ""} title="${title}" aria-label="${title}" type="button"><i class="pi pi-bars" aria-hidden="true"></i></button>`;
+}
+
+function clearDropTargets() {
+  ui.drawer?.querySelectorAll("[data-drop]").forEach((element) => delete element.dataset.drop);
+}
+
+function sortContext(handle) {
+  const kind = handle.dataset.drag;
+  const row = handle.closest(kind === "folder" ? ".cpp-folder" : ".cpp-card");
+  const folder = state.data.folders.find((item) => item.id === row.dataset.folderId);
+  return { kind, folderId: folder.id, id: kind === "folder" ? folder.id : row.dataset.promptId,
+    items: kind === "folder" ? state.data.folders : folder.prompts, row };
+}
+
+function reorder(items, sourceId, targetId, after) {
+  if (sourceId === targetId) return false;
+  const source = items.findIndex((item) => item.id === sourceId);
+  if (source < 0 || !items.some((item) => item.id === targetId)) return false;
+  const [item] = items.splice(source, 1);
+  const target = items.findIndex((entry) => entry.id === targetId);
+  items.splice(target + Number(after), 0, item);
+  return true;
+}
+
+function handleDrag(event) {
+  if (event.type === "dragend") { dragItem = null; clearDropTargets(); return; }
+  if (state.busy || !state.ready) return;
+  if (event.type === "dragstart") {
+    const handle = event.target.closest("[data-drag]");
+    if (!handle || handle.disabled) { event.preventDefault(); return; }
+    dragItem = sortContext(handle);
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", dragItem.id);
+    event.dataTransfer.setDragImage(dragItem.row, 12, 12);
+    event.stopPropagation();
+    return;
+  }
+  if (!dragItem) return;
+  const row = event.target.closest(dragItem.kind === "folder" ? ".cpp-folder" : ".cpp-card");
+  clearDropTargets();
+  if (!row || (dragItem.kind === "prompt" && row.dataset.folderId !== dragItem.folderId)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.dataTransfer.dropEffect = "move";
+  const rect = row.getBoundingClientRect();
+  const after = event.clientY > rect.top + rect.height / 2;
+  row.dataset.drop = after ? "after" : "before";
+  if (event.type !== "drop") return;
+  const targetId = dragItem.kind === "folder" ? row.dataset.folderId : row.dataset.promptId;
+  if (reorder(dragItem.items, dragItem.id, targetId, after)) {
+    render();
+    scheduleSave("Order saved");
+  }
+  dragItem = null;
+  clearDropTargets();
+}
+
+function handleSortKey(event) {
+  const handle = event.target.closest("[data-drag]");
+  if (!handle || handle.disabled || state.busy || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const context = sortContext(handle);
+  const index = context.items.findIndex((item) => item.id === context.id);
+  const offset = event.key === "ArrowUp" ? -1 : 1;
+  const neighbor = context.items[index + offset];
+  if (!neighbor || !reorder(context.items, context.id, neighbor.id, offset > 0)) return;
+  render();
+  const rows = ui.drawer.querySelectorAll(context.kind === "folder" ? ".cpp-folder" : ".cpp-card");
+  [...rows].find((row) => context.kind === "folder" ? row.dataset.folderId === context.id :
+    row.dataset.promptId === context.id && row.dataset.folderId === context.folderId)
+    ?.querySelector("[data-drag]").focus();
+  scheduleSave("Order saved");
+}
+
+function deleteFolder(folder) {
+  if (!window.confirm(`Delete folder "${folder.name}"?`)) return;
+  if (folder.prompts.length && !window.confirm(
+    `This will permanently delete all ${folder.prompts.length} prompts in "${folder.name}". Delete folder and prompts?`,
+  )) return;
+  state.data.folders = state.data.folders.filter((item) => item.id !== folder.id);
+  if (state.folderViewId === folder.id) state.folderViewId = null;
+  ensureSelection();
+  render();
+  scheduleSave("Folder deleted");
+}
+
+function showSetDialog(set = null, imported = null, suggestedName = "") {
+  const dialog = createDialog(imported ? "Import Prompt Set" : set ? "Manage Prompt Set" : "New Prompt Set");
+  dialog.body.innerHTML = `<label class="cpp-field"><span>Name</span><input class="cpp-input" name="name" maxlength="120" required value="${escapeHtml(set?.name ?? suggestedName)}" /></label><div data-error role="alert" class="cpp-meta"></div>`;
+  dialog.saveButton.textContent = imported ? "Import Set" : set ? "Save Name" : "Create Set";
+  if (set && state.sets.length > 1) {
+    const remove = document.createElement("button");
+    remove.className = "cpp-button";
+    remove.dataset.kind = "danger";
+    remove.type = "button";
+    remove.textContent = "Delete Set";
+    remove.addEventListener("click", async () => {
+      if (state.busy) return;
+      if (!window.confirm(`Delete prompt set "${set.name}" and all its folders?`)) return;
+      const count = set.folders.reduce((sum, folder) => sum + folder.prompts.length, 0);
+      if (count && !window.confirm(`Permanently delete all ${count} prompts in "${set.name}"?`)) return;
+      remove.disabled = dialog.saveButton.disabled = true;
+      setBusy(true);
+      try {
+        await saveDataNow();
+        await api(`/${encodeURIComponent(set.id)}`, "DELETE");
+        state.ready = false;
+        dialog.close();
+        setBusy(false);
+        await switchSet(null, true);
+      } catch (error) {
+        dialog.root.querySelector("[data-error]").textContent = error.message;
+      } finally { remove.disabled = dialog.saveButton.disabled = false; setBusy(false); }
+    });
+    dialog.actions.prepend(remove);
+  }
+  dialog.saveButton.addEventListener("click", async () => {
+    if (state.busy) return;
+    const input = dialog.root.querySelector('[name="name"]');
+    const name = input.value.trim();
+    if (!name) { input.reportValidity(); return; }
+    dialog.saveButton.disabled = true;
+    setBusy(true);
+    try {
+      await saveDataNow();
+      if (set) {
+        state.data.name = name;
+        editVersion += 1;
+        await saveDataNow();
+        renderSets();
+      } else {
+        const data = await api("", "POST", { name, ...(imported ? { data: imported } : {}) });
+        state.sets = (await api()).sets;
+        state.data = data;
+        rememberSet(data.id);
+        state.ready = true;
+        state.selectedFolderId = data.folders[0]?.id ?? null;
+        state.folderViewId = null;
+        state.query = state.tagFilter = state.typeFilter = "";
+        editVersion = savedVersion = 0;
+        render();
+      }
+      dialog.close();
+      setStatus(imported ? "Set imported" : "Set saved", "success");
+    } catch (error) {
+      dialog.root.querySelector("[data-error]").textContent = error.message;
+    } finally { dialog.saveButton.disabled = false; setBusy(false); }
+  });
+  dialog.root.querySelector('[name="name"]').focus();
+}
+
+async function reloadSet() {
+  if (editVersion > savedVersion && !window.confirm(
+    "Discard unsaved changes and reload from disk? Cancel and export this set first to keep those edits.",
+  )) return;
+  setBusy(true);
+  try {
+    if (savePromise) {
+      try { await savePromise; } catch { /* Explicit reload recovers a failed save. */ }
+    }
+    savedVersion = editVersion;
+  } finally { setBusy(false); }
+  await switchSet(state.data.id, true);
+}
+
 function handlePanelClick(event) {
   const button = event.target.closest("button");
   if (!button) return;
 
   const action = button.dataset.action;
+  if (action === "close") { closePanel(); return; }
+  if (action === "reload" && !state.busy) { reloadSet(); return; }
+  if (state.busy || !state.ready) return;
   const folderButton = button.closest("[data-folder-id]");
   if (action === "select-folder" && folderButton) {
     state.selectedFolderId = folderButton.dataset.folderId;
+    state.folderViewId = state.selectedFolderId;
     render();
     return;
   }
@@ -581,23 +863,27 @@ function handlePanelClick(event) {
     if (folder) showFolderDialog(folder);
     return;
   }
+  if (action === "delete-folder" && folderButton) {
+    const folder = state.data.folders.find((item) => item.id === folderButton.dataset.folderId);
+    if (folder) deleteFolder(folder);
+    return;
+  }
+  if (action === "all-folders") { state.folderViewId = null; render(); return; }
+  if (action === "new-set") showSetDialog();
+  if (action === "edit-set") showSetDialog(state.data);
 
   const card = button.closest("[data-prompt-id]");
-  const prompt = card ? findPrompt(card.dataset.promptId) : null;
+  const folder = card ? state.data.folders.find((item) => item.id === card.dataset.folderId) : null;
+  const prompt = folder?.prompts.find((item) => item.id === card.dataset.promptId);
 
   if (action === "close") closePanel();
   if (action === "new-folder") showFolderDialog();
   if (action === "new-prompt") showPromptDialog();
-  if (action === "edit-prompt" && prompt) showPromptDialog(prompt);
+  if (action === "edit-prompt" && prompt) showPromptDialog(prompt, folder);
   if (action === "copy" && prompt) copyPrompt(prompt);
   if (action === "insert" && prompt) insertPrompt(prompt);
   if (action === "export") exportPrompts();
   if (action === "import") importPrompts();
-}
-
-function findPrompt(promptId) {
-  const folder = currentFolder();
-  return folder?.prompts.find((prompt) => prompt.id === promptId) ?? null;
 }
 
 async function copyPrompt(prompt) {
@@ -655,6 +941,7 @@ function showFolderDialog(folder = null) {
       const newFolder = { id: uid("folder"), name, prompts: [] };
       state.data.folders.push(newFolder);
       state.selectedFolderId = newFolder.id;
+      state.folderViewId = newFolder.id;
     }
     dialog.close();
     render();
@@ -662,12 +949,18 @@ function showFolderDialog(folder = null) {
   });
 }
 
-function showPromptDialog(prompt = null) {
-  const folder = currentFolder();
-  if (!folder) return;
+function showPromptDialog(prompt = null, sourceFolder = null) {
+  let folder = sourceFolder ?? currentFolder();
+  if (!folder) { setStatus("Create a folder first", "danger"); return; }
 
   const dialog = createDialog(prompt ? "Edit Prompt" : "New Prompt");
   dialog.body.innerHTML = `
+    <label class="cpp-field">
+      <span>Folder</span>
+      <select class="cpp-select" name="folder">
+        ${state.data.folders.map((item) => `<option value="${escapeHtml(item.id)}" ${item.id === folder.id ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}
+      </select>
+    </label>
     <div class="cpp-field">
       <label>Title</label>
       <input class="cpp-input" name="title" value="${escapeHtml(prompt?.title ?? "")}" />
@@ -730,7 +1023,13 @@ function showPromptDialog(prompt = null) {
     nextPrompt.notes = dialog.root.querySelector('[name="notes"]').value.trim();
     nextPrompt.updated_at = currentTimestamp();
 
-    if (!prompt) folder.prompts.unshift(nextPrompt);
+    const destination = state.data.folders.find((item) => item.id === dialog.root.querySelector('[name="folder"]').value);
+    if (prompt && destination !== folder) folder.prompts = folder.prompts.filter((item) => item.id !== prompt.id);
+    if (!prompt || destination !== folder) {
+      // Imports may reuse IDs in different folders; moving must not create a duplicate.
+      if (destination.prompts.some((item) => item.id === nextPrompt.id)) nextPrompt.id = uid("prompt");
+      destination.prompts.unshift(nextPrompt);
+    }
     dialog.close();
     render();
     scheduleSave();
@@ -755,9 +1054,11 @@ function createDialog(title) {
   const close = () => root.remove();
   root.querySelector("form").addEventListener("submit", (event) => event.preventDefault());
   root.addEventListener("mousedown", (event) => {
-    if (event.target === root) close();
+    if (event.target === root && !root.querySelector('[data-action="save"]').disabled) close();
   });
-  root.querySelector('[data-action="cancel"]').addEventListener("click", close);
+  root.querySelector('[data-action="cancel"]').addEventListener("click", () => {
+    if (!root.querySelector('[data-action="save"]').disabled) close();
+  });
 
   return {
     root,
@@ -772,7 +1073,8 @@ function exportPrompts() {
   const blob = new Blob([JSON.stringify(state.data, null, 2)], { type: "application/json" });
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
-  link.download = "comfy-prompt-picker-prompts.json";
+  const name = state.data.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "-").slice(0, 100) || "prompt-set";
+  link.download = `${name}.json`;
   link.click();
   URL.revokeObjectURL(link.href);
   setStatus("Exported", "success");
@@ -788,10 +1090,7 @@ function importPrompts() {
     try {
       const imported = JSON.parse(await file.text());
       if (!Array.isArray(imported.folders)) throw new Error("Missing folders array");
-      state.data = imported;
-      ensureSelection();
-      render();
-      scheduleSave("Imported");
+      showSetDialog(null, imported, String(imported.name || file.name.replace(/\.json$/i, "")).slice(0, 120));
     } catch (error) {
       console.error(error);
       setStatus("Import failed", "danger");
@@ -809,7 +1108,7 @@ function normalizeToolbarButton(button) {
   button.className = "cpp-toolbar-button comfyui-button comfyui-menu-mobile-collapse";
   button.type = "button";
   button.title = "Open Prompt Picker";
-  button.textContent = "Prompt Picker";
+  if (button.textContent !== "Prompt Picker") button.textContent = "Prompt Picker";
   button.onclick = openPanel;
   return button;
 }
@@ -858,7 +1157,7 @@ function addToolbarButton() {
   }
 
   button.classList.add("cpp-floating-trigger");
-  document.body.appendChild(button);
+  if (button.parentElement !== document.body) document.body.appendChild(button);
   return false;
 }
 
@@ -888,11 +1187,6 @@ app.registerExtension({
     });
     observer.observe(document.body, { childList: true, subtree: true });
     window.setTimeout(() => observer.disconnect(), 10000);
-    try {
-      state.data = await fetchData();
-      ensureSelection();
-    } catch (error) {
-      console.warn("Prompt Picker could not load initial data.", error);
-    }
+    // Large libraries are loaded lazily when the picker opens.
   },
 });

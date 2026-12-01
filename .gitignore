@@ -9,3 +9,5 @@ user_data/
 node_modules/
 dist/
 build/
+.venv/
+test-results/

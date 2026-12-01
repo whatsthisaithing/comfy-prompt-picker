@@ -1,6 +1,6 @@
 [project]
 name = "comfy-prompt-picker"
-version = "0.1.0"
+version = "0.2.0"
 description = "A ComfyUI extension for organizing and copying favorite prompts."
 readme = "README.md"
 requires-python = ">=3.10"

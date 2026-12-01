@@ -1,15 +1,16 @@
-"""ComfyUI Prompt Picker.
-
-A small frontend-focused custom node package that stores favorite prompts in a
-server-side JSON file and exposes them through ComfyUI's extension loader.
-"""
+"""ComfyUI Prompt Picker: independently stored prompt sets and legacy migration."""
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
+import re
+import shutil
 import tempfile
+import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,9 @@ __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
 
 PLUGIN_SLUG = "comfy-prompt-picker"
 DATA_FILENAME = "prompts.json"
-MAX_REQUEST_BYTES = 2 * 1024 * 1024
+MAX_REQUEST_BYTES = 32 * 1024 * 1024
+STORE_LOCK = threading.RLock()
+SET_ID_PATTERN = re.compile(r"(?:default|[0-9a-f]{32})\Z")
 
 DEFAULT_DATA: dict[str, Any] = {
     "version": 1,
@@ -88,150 +91,200 @@ def _get_data_path() -> Path:
     return _get_data_dir() / DATA_FILENAME
 
 
-def _normalize_string(value: Any, fallback: str = "") -> str:
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return fallback
-    return str(value)
+def _read_json(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
 
 
-def _normalize_tags(value: Any) -> list[str]:
-    if not isinstance(value, list):
-        return []
-
-    tags: list[str] = []
-    for item in value:
-        tag = _normalize_string(item).strip()
-        if tag and tag not in tags:
-            tags.append(tag[:80])
-    return tags[:32]
-
-
-def _normalize_prompt(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-
-    prompt_id = _normalize_string(value.get("id")).strip()
-    body = _normalize_string(value.get("body")).strip()
-    title = _normalize_string(value.get("title")).strip()
-
-    if not prompt_id:
-        return None
-    if not title and not body:
-        return None
-
-    prompt_type = _normalize_string(value.get("type"), "positive").strip() or "positive"
-    if prompt_type not in {"positive", "negative", "style", "character", "setting", "note"}:
-        prompt_type = "positive"
-
-    return {
-        "id": prompt_id[:120],
-        "title": (title or body[:72])[:160],
-        "body": body[:20000],
-        "type": prompt_type,
-        "tags": _normalize_tags(value.get("tags")),
-        "notes": _normalize_string(value.get("notes")).strip()[:4000],
-        "created_at": value.get("created_at") if isinstance(value.get("created_at"), str) else None,
-        "updated_at": value.get("updated_at") if isinstance(value.get("updated_at"), str) else None,
-    }
+def _atomic_write(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            temp_name = handle.name
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    finally:
+        if temp_name and os.path.exists(temp_name):
+            os.unlink(temp_name)
 
 
-def _normalize_folder(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-
-    folder_id = _normalize_string(value.get("id")).strip()
-    folder_name = _normalize_string(value.get("name")).strip()
-
-    if not folder_id:
-        return None
-
-    prompts = []
-    for prompt in value.get("prompts", []):
-        normalized = _normalize_prompt(prompt)
-        if normalized is not None:
-            prompts.append(normalized)
-
-    return {
-        "id": folder_id[:120],
-        "name": (folder_name or "Untitled Folder")[:120],
-        "prompts": prompts[:500],
-    }
-
-
-def _normalize_data(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        value = {}
-
-    folders = []
-    seen_folder_ids: set[str] = set()
-    for folder in value.get("folders", []):
-        normalized = _normalize_folder(folder)
-        if normalized is None or normalized["id"] in seen_folder_ids:
-            continue
-        seen_folder_ids.add(normalized["id"])
-        folders.append(normalized)
-
-    if not folders:
-        folders = copy.deepcopy(DEFAULT_DATA["folders"])
-
-    return {
-        "version": 1,
-        "folders": folders[:100],
-        "updated_at": value.get("updated_at") if isinstance(value.get("updated_at"), str) else None,
-    }
+def _validate_data(value: Any) -> dict[str, Any]:
+    """Reject malformed libraries, never silently trim or drop user content."""
+    if not isinstance(value, dict) or not isinstance(value.get("folders"), list):
+        raise ValueError("A prompt set must contain a folders array")
+    if value.get("version", 1) not in (1, 2):
+        raise ValueError("Unsupported prompt set version")
+    folder_ids = set()
+    for folder in value["folders"]:
+        if not isinstance(folder, dict):
+            raise ValueError("Invalid folder")
+        folder_id = folder.get("id")
+        if not isinstance(folder_id, str) or not folder_id or folder_id in folder_ids:
+            raise ValueError("Folder IDs must be nonempty and unique within a set")
+        folder_ids.add(folder_id)
+        if not isinstance(folder.get("name"), str) or not isinstance(folder.get("prompts"), list):
+            raise ValueError("Folders require a name and prompts array")
+        prompt_ids = set()
+        for prompt in folder["prompts"]:
+            if not isinstance(prompt, dict):
+                raise ValueError("Invalid prompt")
+            prompt_id = prompt.get("id")
+            if not isinstance(prompt_id, str) or not prompt_id or prompt_id in prompt_ids:
+                raise ValueError("Prompt IDs must be nonempty and unique within a folder")
+            prompt_ids.add(prompt_id)
+            for field in ("title", "body"):
+                if not isinstance(prompt.get(field), str):
+                    raise ValueError(f"Prompt {field} must be text")
+            if "notes" in prompt and not isinstance(prompt["notes"], str):
+                raise ValueError("Prompt notes must be text")
+            if "type" in prompt and not isinstance(prompt["type"], str):
+                raise ValueError("Prompt type must be text")
+            tags = prompt.get("tags", [])
+            if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+                raise ValueError("Prompt tags must be an array of text")
+    return copy.deepcopy(value)
 
 
-def _load_data() -> dict[str, Any]:
-    data_path = _get_data_path()
-    if not data_path.exists():
-        data = copy.deepcopy(DEFAULT_DATA)
-        data["updated_at"] = _utc_now()
-        _save_data(data)
-        return data
-
-    with data_path.open("r", encoding="utf-8") as handle:
-        return _normalize_data(json.load(handle))
+def _set_name(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > 120:
+        raise ValueError("Set name must be between 1 and 120 characters")
+    return value.strip()
 
 
-def _save_data(data: dict[str, Any]) -> None:
-    normalized = _normalize_data(data)
-    normalized["updated_at"] = _utc_now()
+def _set_path(set_id: str) -> Path:
+    if not SET_ID_PATTERN.fullmatch(set_id):
+        raise ValueError("Invalid prompt set ID")
+    return _get_data_dir() / "sets" / f"{set_id}.json"
 
-    data_path = _get_data_path()
-    with tempfile.NamedTemporaryFile(
-        "w",
-        encoding="utf-8",
-        dir=str(data_path.parent),
-        delete=False,
-    ) as handle:
-        json.dump(normalized, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-        temp_name = handle.name
 
-    os.replace(temp_name, data_path)
+def _catalog() -> dict[str, Any]:
+    path = _get_data_dir() / "catalog.json"
+    if path.exists():
+        return _read_json(path)
+
+    # The catalog is committed last, making an interrupted migration safe to retry.
+    legacy_path = _get_data_path()
+    data = _validate_data(_read_json(legacy_path)) if legacy_path.exists() else copy.deepcopy(DEFAULT_DATA)
+    if legacy_path.exists():
+        backup = legacy_path.with_name("prompts.pre-sets.backup.json")
+        if not backup.exists():
+            shutil.copy2(legacy_path, backup)
+    data.update(version=2, id="default", name="Default", revision=1, updated_at=_utc_now())
+    _atomic_write(_set_path("default"), data)
+    catalog = {"version": 2, "sets": [{"id": "default", "name": "Default"}]}
+    _atomic_write(path, catalog)
+    return catalog
+
+
+def _load_set(set_id: str) -> dict[str, Any]:
+    catalog = _catalog()
+    if not any(item["id"] == set_id for item in catalog["sets"]):
+        raise KeyError("Prompt set not found")
+    data = _validate_data(_read_json(_set_path(set_id)))
+    # Catalog metadata wins if a rename was interrupted between the two writes.
+    data["name"] = next(item["name"] for item in catalog["sets"] if item["id"] == set_id)
+    return data
+
+
+def _create_set(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object")
+    catalog = _catalog()
+    name = _set_name(payload.get("name"))
+    source = payload.get("data", {"version": 2, "folders": []})
+    data = _validate_data(source)
+    set_id = uuid.uuid4().hex
+    data.update(version=2, id=set_id, name=name, revision=1, updated_at=_utc_now())
+    _atomic_write(_set_path(set_id), data)
+    catalog["sets"].append({"id": set_id, "name": name})
+    _atomic_write(_get_data_dir() / "catalog.json", catalog)
+    return data
+
+
+class StaleRevision(ValueError):
+    pass
+
+
+def _save_set(set_id: str, payload: Any) -> dict[str, Any]:
+    current = _load_set(set_id)
+    data = _validate_data(payload)
+    if data.get("revision") != current["revision"]:
+        raise StaleRevision("This set changed in another tab. Export unsaved edits, then use Reload saved prompts.")
+    name = _set_name(data.get("name"))
+    data.update(version=2, id=set_id, name=name, revision=current["revision"] + 1, updated_at=_utc_now())
+    _atomic_write(_set_path(set_id), data)
+    if name != current["name"]:
+        catalog = _catalog()
+        next(item for item in catalog["sets"] if item["id"] == set_id)["name"] = name
+        _atomic_write(_get_data_dir() / "catalog.json", catalog)
+    return data
+
+
+def _delete_set(set_id: str) -> None:
+    _load_set(set_id)
+    catalog = _catalog()
+    if len(catalog["sets"]) == 1:
+        raise ValueError("Keep at least one prompt set")
+    catalog["sets"] = [item for item in catalog["sets"] if item["id"] != set_id]
+    _atomic_write(_get_data_dir() / "catalog.json", catalog)
+    _set_path(set_id).unlink(missing_ok=True)
 
 
 if PromptServer is not None and web is not None:
     routes = PromptServer.instance.routes
 
-    @routes.get("/prompt_picker/data")
-    async def get_prompt_picker_data(request: web.Request) -> web.Response:
-        return web.json_response(_load_data())
-
-    @routes.post("/prompt_picker/data")
-    async def save_prompt_picker_data(request: web.Request) -> web.Response:
-        if request.content_length and request.content_length > MAX_REQUEST_BYTES:
-            raise web.HTTPRequestEntityTooLarge(
-                max_size=MAX_REQUEST_BYTES,
-                actual_size=request.content_length,
-            )
-
+    async def _payload(request):
+        # Bound streamed bodies too, without changing ComfyUI's application limit.
+        request = request.clone(client_max_size=MAX_REQUEST_BYTES)
         try:
-            payload = await request.json()
-        except json.JSONDecodeError as exc:
+            return await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise web.HTTPBadRequest(text="Invalid JSON body") from exc
 
-        _save_data(payload)
-        return web.json_response(_load_data())
+    async def _respond(operation, *args):
+        def execute():
+            with STORE_LOCK:
+                return web.json_response(operation(*args))
+        try:
+            # Large library reads/writes must not stall ComfyUI's event loop.
+            return await asyncio.to_thread(execute)
+        except StaleRevision as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        except KeyError as exc:
+            raise web.HTTPNotFound(text="Prompt set not found") from exc
+
+    @routes.get("/prompt_picker/sets")
+    async def list_prompt_sets(request):
+        return await _respond(_catalog)
+
+    @routes.post("/prompt_picker/sets")
+    async def create_prompt_set(request):
+        return await _respond(_create_set, await _payload(request))
+
+    @routes.get("/prompt_picker/sets/{set_id}")
+    async def get_prompt_set(request):
+        return await _respond(_load_set, request.match_info["set_id"])
+
+    @routes.post("/prompt_picker/sets/{set_id}")
+    async def save_prompt_set(request):
+        return await _respond(_save_set, request.match_info["set_id"], await _payload(request))
+
+    @routes.delete("/prompt_picker/sets/{set_id}")
+    async def delete_prompt_set(request):
+        return await _respond(_delete_set, request.match_info["set_id"])
+
+    @routes.get("/prompt_picker/data")
+    async def get_legacy_data(request):
+        return await _respond(lambda: _load_set(_catalog()["sets"][0]["id"]))
+
+    @routes.post("/prompt_picker/data")
+    async def reject_legacy_save(request):
+        raise web.HTTPConflict(text="Prompt Picker now uses sets. Refresh ComfyUI before editing.")
