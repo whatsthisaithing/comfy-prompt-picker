@@ -32,7 +32,7 @@ async def main():
 
         async def index(request):
             return web.Response(text='''<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Prompt Picker Test Harness</title>
-<style>body{margin:0;background:#292929;font:14px system-ui} .toolbar{display:flex;justify-content:flex-end;padding:10px} .pi{font-style:normal}.pi-bars:before{content:"\\2630"}.pi-pencil:before{content:"\\270e"}.pi-trash:before{content:"\\00d7"}.pi-plus:before,.pi-folder-plus:before{content:"+"}.pi-refresh:before{content:"\\21bb"}</style></head><body><div class="toolbar"><div id="settings"></div></div><script type="module" src="/extensions/prompt_picker/prompt_picker.js"></script></body></html>''', content_type="text/html")
+<style>body{margin:0;background:#292929;font:14px system-ui} .toolbar{display:flex;justify-content:flex-end;padding:10px} .pi{font-style:normal}.pi-ellipsis-v:before{content:"\\22ee"}.pi-pencil:before{content:"\\270e"}.pi-trash:before{content:"\\00d7"}.pi-plus:before,.pi-folder-plus:before{content:"+"}.pi-refresh:before{content:"\\21bb"}</style></head><body><div class="toolbar"><div id="settings"></div></div><script type="module" src="/extensions/prompt_picker/prompt_picker.js"></script></body></html>''', content_type="text/html")
 
         async def app_stub(request):
             return web.Response(text='''export const app = {

@@ -35,9 +35,9 @@ Restart ComfyUI and refresh the browser.
 4. Click **Copy** to put a prompt on the clipboard.
 5. Select a text/prompt node and click **Insert** to place the prompt directly into the first compatible text widget.
 
-Search defaults to all folders in the active set and never includes other sets. Select a folder to narrow the view, or use **All Folders** to restore the whole-set view. Starting a new search restores the whole-set scope. Tag and type filters apply within the displayed view.
+Search defaults to all folders in the active set and never includes other sets. Select a folder to narrow the view; select it again to restore the whole-set view. Starting a new search also restores the whole-set scope. Tag and type filters apply within the displayed view.
 
-Hover over a folder or prompt to reveal its left-side drag handle. Drop on the upper or lower half of another item to place it before or after that item. Folders reorder within the set; prompts reorder within their folder. Prompt sorting is disabled while search or filters are active. Keyboard users can focus a handle and press Up/Down. Folder and prompt order is saved automatically.
+Hover over a folder or prompt to reveal its narrow, dotted drag strip just outside the left edge. Handles also appear on keyboard focus, without shifting the content. Drop on the upper or lower half of another item to place it before or after that item. Folders reorder within the set; prompts reorder within their folder. Prompt sorting is disabled while search or filters are active. Keyboard users can focus a handle and press Up/Down. Folder and prompt order is saved automatically.
 
 The trash icon deletes a folder after confirmation. Nonempty folders require a second confirmation showing how many prompts will be deleted. Deleting the last folder leaves the set empty, without restoring sample prompts. Set deletion uses the same confirmation rules; at least one set must remain.
 

@@ -106,6 +106,7 @@ async function saveDataNow() {
 
 function scheduleSave(message = "Saved") {
   editVersion += 1;
+  setStatus("Saving...");
   window.clearTimeout(ui.saveTimer);
   ui.saveTimer = window.setTimeout(async () => {
     try {
@@ -309,11 +310,12 @@ function injectStyles() {
       display: grid;
       gap: 8px;
     }
+    .cpp-folder-list { margin-left: 12px; }
     .cpp-prompt-list {
       align-content: start;
       min-height: 0;
       overflow: auto;
-      padding: 12px;
+      padding: 12px 12px 12px 24px;
     }
     .cpp-folder {
       align-items: center;
@@ -322,7 +324,7 @@ function injectStyles() {
       border-radius: 6px;
       color: #e8edf5;
       display: grid;
-      grid-template-columns: 24px minmax(0, 1fr) auto 24px 24px;
+      grid-template-columns: minmax(0, 1fr) auto 24px 24px;
       gap: 4px;
       padding: 6px 4px;
     }
@@ -361,7 +363,7 @@ function injectStyles() {
       align-items: center;
       display: grid;
       gap: 10px;
-      grid-template-columns: 24px minmax(0, 1fr) auto;
+      grid-template-columns: minmax(0, 1fr) auto;
     }
     .cpp-prompt-title {
       font: 700 14px/1.25 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -454,26 +456,41 @@ function injectStyles() {
     }
     .cpp-overlay *, .cpp-dialog-backdrop * { box-sizing: border-box; letter-spacing: 0; }
     .cpp-set-controls { display: grid; grid-template-columns: minmax(0, 1fr) 28px 28px; gap: 4px; align-items: center; margin-bottom: 12px; }
-    .cpp-set-label { display: block; font-size: 12px; color: #aeb7c5; margin-bottom: 6px; }
+    .cpp-set-label { display: block; font-size: 12px; font-weight: 400; color: #aeb7c5; margin: 0 0 6px; }
     .cpp-folder-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
-    .cpp-folder-tools > :first-child { flex: 1; text-align: left; }
+    .cpp-folder-tools > :first-child { flex: 1; margin: 0; }
     .cpp-icon { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 28px; padding: 0; background: transparent; border: 0; border-radius: 4px; color: #aeb7c5; cursor: pointer; flex-shrink: 0; }
     .cpp-icon:hover, .cpp-icon:focus-visible { color: #fff; background: #363d46; }
     .cpp-icon[data-action="delete-folder"]:hover { color: #ff9aa4; }
-    .cpp-drag { opacity: 0; cursor: grab; touch-action: none; }
-    .cpp-folder:hover .cpp-drag, .cpp-card:hover .cpp-drag, .cpp-drag:focus-visible { opacity: 1; }
+    .cpp-drag {
+      position: absolute;
+      left: -15px;
+      top: -1px;
+      bottom: -1px;
+      width: 14px;
+      height: auto;
+      border-radius: 6px 0 0 6px;
+      background: #2b3037;
+      opacity: 0;
+      cursor: grab;
+      touch-action: none;
+    }
+    .cpp-drag i { font-size: 12px; pointer-events: none; }
+    .cpp-folder:hover > .cpp-drag, .cpp-card:hover > .cpp-drag, .cpp-drag:focus { opacity: 1; }
+    .cpp-drag:hover, .cpp-drag:focus-visible { background: #454e5b; }
+    .cpp-drag:active { background: #526170; cursor: grabbing; }
     .cpp-drag:disabled { cursor: not-allowed; }
+    .cpp-drag:disabled i { opacity: .45; }
     [data-drop="before"] { box-shadow: 0 -3px 0 #73d69c; }
     [data-drop="after"] { box-shadow: 0 3px 0 #73d69c; }
-    .cpp-folder, .cpp-card { min-width: 0; }
+    .cpp-folder, .cpp-card { min-width: 0; position: relative; }
     .cpp-card-head > div { min-width: 0; }
     .cpp-meta { overflow-wrap: anywhere; }
     .cpp-dialog [data-dialog-body] { display: grid; gap: 12px; }
-    .cpp-button:disabled, .cpp-icon:disabled { opacity: .45; cursor: not-allowed; }
+    .cpp-button:disabled, .cpp-icon:not(.cpp-drag):disabled { opacity: .45; cursor: not-allowed; }
     @media (hover: none) { .cpp-drag { opacity: 1; } }
     @media (max-width: 960px) {
-      .cpp-card-head { grid-template-columns: 24px minmax(0, 1fr); }
-      .cpp-card-head .cpp-actions { grid-column: 2; }
+      .cpp-card-head { grid-template-columns: minmax(0, 1fr); }
     }
     @media (max-width: 760px) {
       .cpp-drawer { width: 100vw; max-width: 100vw; }
@@ -517,7 +534,7 @@ function buildPanel() {
           ${iconButton("edit-set", "pencil", "Manage prompt set")}
         </div>
         <div class="cpp-folder-tools">
-          <button class="cpp-button" data-action="all-folders" type="button">All Folders</button>
+          <h2 class="cpp-set-label">Folders</h2>
           ${iconButton("new-folder", "folder-plus", "New folder")}
         </div>
         <div class="cpp-folder-list"></div>
@@ -614,7 +631,7 @@ function renderFolders() {
       (folder) => `
         <div class="cpp-folder" data-folder-id="${escapeHtml(folder.id)}" data-active="${folder.id === state.folderViewId}">
           ${dragHandle("folder", "Reorder folder")}
-          <button class="cpp-folder-select" data-action="select-folder" type="button">
+          <button class="cpp-folder-select" data-action="select-folder" aria-pressed="${folder.id === state.folderViewId}" title="${folder.id === state.folderViewId ? "Show all folders" : `Show ${escapeHtml(folder.name)}`}" type="button">
             <span class="cpp-folder-name">${escapeHtml(folder.name)}</span>
           </button>
           <span class="cpp-count">${(folder.prompts ?? []).length}</span>
@@ -624,7 +641,6 @@ function renderFolders() {
       `,
     )
     .join("");
-  ui.drawer.querySelector('[data-action="all-folders"]').dataset.kind = state.folderViewId ? "ghost" : "primary";
 }
 
 function renderFilters() {
@@ -654,8 +670,8 @@ function renderPrompts() {
     .map(
       ({ prompt, folder }) => `
         <article class="cpp-card" data-prompt-id="${escapeHtml(prompt.id)}" data-folder-id="${escapeHtml(folder.id)}">
+          ${dragHandle("prompt", "Reorder prompt", Boolean(state.query || state.tagFilter || state.typeFilter))}
           <div class="cpp-card-head">
-            ${dragHandle("prompt", "Reorder prompt", Boolean(state.query || state.tagFilter || state.typeFilter))}
             <div>
               <div class="cpp-prompt-title">${escapeHtml(prompt.title)}</div>
               <div class="cpp-meta">${escapeHtml(folder.name)} &middot; ${escapeHtml(prompt.type ?? "positive")}</div>
@@ -676,7 +692,7 @@ function renderPrompts() {
 
 function dragHandle(kind, label, disabled = false) {
   const title = disabled ? "Clear search and filters to reorder prompts" : `${label} (Arrow Up/Down also supported)`;
-  return `<button class="cpp-icon cpp-drag" data-drag="${kind}" draggable="${!disabled}" ${disabled ? "disabled" : ""} title="${title}" aria-label="${title}" type="button"><i class="pi pi-bars" aria-hidden="true"></i></button>`;
+  return `<button class="cpp-icon cpp-drag" data-drag="${kind}" draggable="${!disabled}" ${disabled ? "disabled" : ""} title="${title}" aria-label="${title}" type="button"><i class="pi pi-ellipsis-v" aria-hidden="true"></i></button>`;
 }
 
 function clearDropTargets() {
@@ -854,7 +870,7 @@ function handlePanelClick(event) {
   const folderButton = button.closest("[data-folder-id]");
   if (action === "select-folder" && folderButton) {
     state.selectedFolderId = folderButton.dataset.folderId;
-    state.folderViewId = state.selectedFolderId;
+    state.folderViewId = state.folderViewId === state.selectedFolderId ? null : state.selectedFolderId;
     render();
     return;
   }
@@ -868,7 +884,6 @@ function handlePanelClick(event) {
     if (folder) deleteFolder(folder);
     return;
   }
-  if (action === "all-folders") { state.folderViewId = null; render(); return; }
   if (action === "new-set") showSetDialog();
   if (action === "edit-set") showSetDialog(state.data);
 

@@ -46,11 +46,47 @@ async function main() {
   const card = (id) => page.locator(`.cpp-card[data-prompt-id="${id}"]`);
   const search = page.locator('[data-ref="search"]');
 
+  assert.equal(await page.getByRole("heading", { name: "Folders", exact: true }).count(), 1);
+  assert.equal(await page.getByRole("button", { name: "All Folders", exact: true }).count(), 0);
+  await fs.mkdir(path.join(root, "test-results"), { recursive: true });
+  for (const row of [card("eagle"), folder("birds")]) {
+    const handle = row.locator(":scope > [data-drag]");
+    await page.mouse.move(0, 0);
+    assert.equal(await handle.evaluate((element) => getComputedStyle(element).opacity), "0");
+    const rowBox = await row.boundingBox();
+    const handleBox = await handle.boundingBox();
+    assert.ok(handleBox.x < rowBox.x && handleBox.x + handleBox.width <= rowBox.x + 1);
+    assert.ok(Math.abs(handleBox.height - rowBox.height) <= 1);
+    assert.equal(await handle.locator(".pi-ellipsis-v").count(), 1);
+    const text = row.locator(".cpp-prompt-title, .cpp-folder-name");
+    const before = await text.boundingBox();
+    await row.hover();
+    assert.equal(await handle.evaluate((element) => getComputedStyle(element).opacity), "1");
+    assert.deepEqual(await text.boundingBox(), before);
+    await handle.hover();
+    assert.equal(await handle.evaluate((element) => getComputedStyle(element).cursor), "grab");
+    await page.screenshot({ path: path.join(root, "test-results", `handle-${await handle.getAttribute("data-drag")}-hover.png`) });
+    await handle.focus();
+    await page.mouse.move(0, 0);
+    assert.equal(await handle.evaluate((element) => getComputedStyle(element).opacity), "1");
+    await handle.evaluate((element) => element.blur());
+  }
+  const titleBox = await card("eagle").locator(".cpp-prompt-title").boundingBox();
+  const subtitleBox = await card("eagle").locator(".cpp-meta").boundingBox();
+  const bodyBox = await card("eagle").locator(".cpp-body-text").boundingBox();
+  assert.equal(titleBox.x, bodyBox.x);
+  assert.equal(subtitleBox.x, bodyBox.x);
+  check("folder heading is static; dotted edge handles reveal without indenting or shifting content");
+
+  await folder("landscapes").locator('[data-action="select-folder"]').click();
+  assert.equal(await page.locator(".cpp-card").count(), 1);
+  await folder("landscapes").locator('[data-action="select-folder"]').click();
+  assert.equal(await page.locator(".cpp-card").count(), 4);
   await folder("landscapes").locator('[data-action="select-folder"]').click();
   await search.fill("Eagle");
   assert.deepEqual(await titles(), ["Eagle portrait"]);
   await search.fill("");
-  check("search defaults to the full active set even after viewing a folder");
+  check("selected folders toggle back to the full set; search still defaults to the full active set");
 
   await folder("birds").locator('[data-action="select-folder"]').click();
   await card("eagle").locator('[data-action="copy"]').click();
